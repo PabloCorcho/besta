@@ -1007,6 +1007,7 @@ def posterior_over_models(
     model_weights: Optional[np.ndarray] = None,
     prior_needs_observables: bool = False,
     observables_models: Optional[np.ndarray] = None,
+    log_model_weights: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Compute normalised posterior weights over models.
@@ -1019,8 +1020,8 @@ def posterior_over_models(
         Measurement uncertainties for the query.
     X_models : ndarray, shape (Nc, P)
         Candidate model observables.
-    targets_models : ndarray, shape (Nc, Q)
-        Candidate model targets.
+    targets_models : ndarray, shape (Nc, Q) or None
+        Candidate model targets. May be None for a ``FlatPrior`` (not used).
     likelihood : Likelihood
         Likelihood instance to evaluate log p(x | model).
     prior : Prior
@@ -1031,6 +1032,8 @@ def posterior_over_models(
         If True, the prior expects observables to evaluate (for p(z|m)).
     observables_models : ndarray, shape (Nc, P), optional
         Candidate observables to pass to the prior if needed.
+    log_model_weights : ndarray, shape (Nc,), optional
+        log of the sampling weights (precomputed); used instead of ``model_weights`` when given.
 
     Returns
     -------
@@ -1039,7 +1042,9 @@ def posterior_over_models(
     """
     logL = likelihood.log_likelihood(x_native, sigma_native, X_models)
 
-    if prior_needs_observables:
+    if isinstance(prior, FlatPrior):
+        logP = 0.0                                   # constant: drops out of the normalisation
+    elif prior_needs_observables:
         logP = prior.log_prob_for_models(
             targets_models,
             observables=observables_models
@@ -1050,7 +1055,9 @@ def posterior_over_models(
         logP = prior.log_prob_for_models(targets_models)
 
     logw = logL + logP
-    if model_weights is not None:
+    if log_model_weights is not None:
+        logw = logw + log_model_weights
+    elif model_weights is not None:
         # multiply in linear space -> add in log space
         with np.errstate(divide="ignore"):
             logw = logw + np.log(np.clip(model_weights, 1e-300, np.inf))
@@ -1064,7 +1071,7 @@ def posterior_over_models(
 # Numba-dedicated likelihood for increased performance
 
 
-@njit(parallel=True, fastmath=True, cache=True)
+@njit(parallel=True, fastmath=True, cache=True, nogil=True)
 def _quadform_diag_parallel(X, x, h):
     N, P = X.shape
     out = np.empty(N, dtype=np.float64)
@@ -1078,10 +1085,25 @@ def _quadform_diag_parallel(X, x, h):
         out[i] = s
     return out
 
-@njit(parallel=True, fastmath=True, cache=True)
+@njit(parallel=True, fastmath=True, cache=True, nogil=True)
 def _loglike_gaussprod_diag(X, x, h):
     q = _quadform_diag_parallel(X, x, h)
     return -0.5 * q
+
+
+@njit(fastmath=True, cache=True, nogil=True)
+def _loglike_gaussprod_diag_serial(X, x, h):
+    """Serial version (no Numba thread pool), for calls from several Python threads at once (nogil)."""
+    N, P = X.shape
+    out = np.empty(N, dtype=np.float64)
+    invh = 1.0 / h
+    for i in range(N):
+        s = 0.0
+        for j in range(P):
+            d = (X[i, j] - x[j]) * invh[j]
+            s += d * d
+        out[i] = -0.5 * s
+    return out
 
 
 class NumbaGaussianProductLikelihood(GaussianProductLikelihood):
@@ -1096,17 +1118,26 @@ class NumbaGaussianProductLikelihood(GaussianProductLikelihood):
         bandwidth_floor: float = 0.0,
         scale: float = 1.0,
         prefer_batch: bool = False,
+        parallel: bool = True,
     ):
         super().__init__(bandwidth_floor=bandwidth_floor, scale=scale)
         self.prefer_batch = prefer_batch
+        # parallel=True: Numba thread pool inside each call (one caller). GridFitter.fit_batch sets it to False while
+        # it runs several worker threads, which then each run the serial kernel without the GIL.
+        self.parallel = parallel
 
     def log_likelihood(self, x_native, sigma_native, X_models):
-        # C-contiguous float64 for best performance (https://stackoverflow.com/questions/67784563/how-to-make-two-arrays-contiguous-so-that-numba-can-speed-up-np-dot)
+        # C-contiguous arrays for best performance. The models keep their dtype (float32 grids are not copied to
+        # float64; the kernel accumulates in float64).
         x = np.ascontiguousarray(x_native, dtype=np.float64)
-        X = np.ascontiguousarray(X_models, dtype=np.float64)
+        X = np.ascontiguousarray(X_models)
+        if X.dtype not in (np.float32, np.float64):
+            X = X.astype(np.float64)
         sigma = np.ascontiguousarray(sigma_native, dtype=np.float64)
         # Match parent class: apply scale and bandwidth_floor
         h = np.maximum(self.scale * sigma, self.bandwidth_floor)
         h = np.ascontiguousarray(h, dtype=np.float64)
 
-        return _loglike_gaussprod_diag(X, x, h)
+        if self.parallel:
+            return _loglike_gaussprod_diag(X, x, h)
+        return _loglike_gaussprod_diag_serial(X, x, h)
