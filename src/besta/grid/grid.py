@@ -66,6 +66,64 @@ def _guess_slices(n_objects, n_observables, n_jobs, tasks_per_worker=6):
     return out
 
 
+def _resample_posterior(
+    cand_idx: np.ndarray,
+    w: np.ndarray,
+    *,
+    n_draws: int,
+    seed: Optional[int] = None,
+    query_index: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """
+    Store a posterior as a weighted random resample.
+
+    ``n_draws`` models are drawn with replacement from ``cand_idx`` with
+    probabilities ``w``. The unique indices are returned with weights equal
+    to their draw counts divided by ``n_draws``, so any posterior expectation
+    computed from the output is an unbiased Monte-Carlo estimate of the full
+    posterior expectation (unlike mass truncation, which removes the tails).
+
+    The random stream is seeded with ``(seed, query_index)`` so the result for
+    a query does not depend on how queries are split across workers.
+
+    Returns
+    -------
+    idx_kept, w_kept, meta
+        ``meta`` follows the truncation bookkeeping keys; ``mass_kept`` is the
+        full-posterior mass of the unique drawn models.
+    """
+    cand_idx = np.asarray(cand_idx)
+    w = np.asarray(w, dtype=float)
+    n_before = int(w.size)
+    if n_before == 0:
+        return cand_idx[:0], w[:0], {
+            "n_before": 0, "n_after": 0, "keep_mass": np.nan,
+            "mass_kept": 0.0, "mass_dropped": 0.0, "cut_weight": np.nan,
+            "ess_before": 0.0, "ess_after": 0.0,
+        }
+    ssum = w.sum()
+    p = w / ssum if (np.isfinite(ssum) and ssum > 0) else np.full(n_before, 1.0 / n_before)
+    ess_before = float(1.0 / np.sum(p * p))
+    n_draws = max(1, int(n_draws))
+    ss = [int(query_index)] if seed is None else [int(seed), int(query_index)]
+    rng = np.random.default_rng(ss)
+    draws = rng.choice(n_before, size=n_draws, replace=True, p=p)
+    uniq, counts = np.unique(draws, return_counts=True)
+    w_kept = counts.astype(float) / float(n_draws)
+    mass_kept = float(p[uniq].sum())
+    meta = {
+        "n_before": n_before,
+        "n_after": int(uniq.size),
+        "keep_mass": np.nan,
+        "mass_kept": mass_kept,
+        "mass_dropped": 1.0 - mass_kept,
+        "cut_weight": float(p[uniq].min()),
+        "ess_before": ess_before,
+        "ess_after": float(1.0 / np.sum(w_kept * w_kept)),
+    }
+    return cand_idx[uniq], w_kept, meta
+
+
 def _truncate_posterior_mass(
     cand_idx: np.ndarray,
     w: np.ndarray,
@@ -1771,6 +1829,10 @@ class GridFitter:
         posterior_keep_min_candidates: int = 128,
         posterior_keep_max_candidates: Optional[int] = None,
         posterior_keep_ties: bool = False,
+        # Stats on the full posterior and/or store a random resample
+        stats_on_full_posterior: bool = False,
+        posterior_resample_n: Optional[int] = None,
+        posterior_resample_seed: Optional[int] = None,
         return_mode: str = "iter",  # "iter" | "list"
         # Save results into HDF5
         output_hdf5_path: Optional[str] = None,
@@ -1871,6 +1933,21 @@ class GridFitter:
             scheduling overhead.
         dry_run : bool, optional
             If True, perform only the memory check and return an empty dict.
+        stats_on_full_posterior : bool, optional
+            If True, ``stats`` (and ``posts_target``) are computed on the full
+            candidate posterior rather than on the truncated/stored one.
+            Implied when ``posterior_resample_n`` is set. Default False keeps
+            the previous behaviour.
+        posterior_resample_n : int or None, optional
+            If set, the stored posterior (``candidates``/``post_models``) is a
+            random resample of this many draws from the full candidate
+            posterior: unique model indices with weights count/n. This replaces
+            mass truncation (``posterior_keep_*`` are ignored) and gives
+            unbiased Monte-Carlo estimates of any posterior expectation computed
+            later from the stored output.
+        posterior_resample_seed : int or None, optional
+            Seed for the resampling; combined with the query index so results
+            do not depend on slicing or ``n_jobs``.
 
         Returns
         -------
@@ -1936,6 +2013,14 @@ class GridFitter:
         else:
             stats_j, stats_key = [], []
 
+        # Target columns used for the statistics, stored row-wise (K, N) so that
+        # each source only gathers K x n_candidates values (not the full rows).
+        stats_T = (
+            np.ascontiguousarray(self.grid.targets[:, stats_j].T)
+            if len(stats_j) > 0
+            else None
+        )
+
         # Backend selection
         if backend not in ("thread", "process"):
             raise ValueError("backend must be 'thread' or 'process'")
@@ -1963,7 +2048,12 @@ class GridFitter:
                 f"Starting batch fit: #queries={M}, #observables={P}, "
                 f"batch backend={backend}, n_jobs={n_jobs}, job tasks={len(slices)}"
             )
-            if posterior_keep_mass is not None:
+            if posterior_resample_n is not None:
+                logger.info(
+                    f"  - posterior storage: random resample of "
+                    f"{int(posterior_resample_n)} draws (seed={posterior_resample_seed})"
+                )
+            elif posterior_keep_mass is not None:
                 logger.info(
                     f"  - truncation: keep_mass={posterior_keep_mass}, "
                     f"\n - min candidates={posterior_keep_min_candidates}"
@@ -2076,15 +2166,33 @@ class GridFitter:
                     candidate_idx=cand_idx,
                 )
 
+                # normalised full posterior (used for stats if requested)
+                ssum_full = np.sum(w_full)
+                if not np.isfinite(ssum_full) or ssum_full <= 0:
+                    w_full_n = np.full(
+                        w_full.shape, 1.0 / max(1, w_full.size), dtype=float
+                    )
+                else:
+                    w_full_n = w_full / ssum_full
+
                 # truncation
                 should_truncate = (
-                    posterior_keep_mass is not None
+                    posterior_resample_n is None
+                    and posterior_keep_mass is not None
                     and (
                         posterior_keep_mass < 0.9999
                         or posterior_keep_max_candidates is not None
                     )
                 )
-                if should_truncate:
+                if posterior_resample_n is not None:
+                    cand_kept, w_kept, tmeta = _resample_posterior(
+                        cand_idx,
+                        w_full_n,
+                        n_draws=int(posterior_resample_n),
+                        seed=posterior_resample_seed,
+                        query_index=m,
+                    )
+                elif should_truncate:
                     cand_kept, w_kept, tmeta = _truncate_posterior_mass(
                         cand_idx,
                         w_full,
@@ -2120,7 +2228,11 @@ class GridFitter:
                         else 0.0,
                     }
 
-                # compute stats on truncated posterior
+                # statistics: full posterior or the stored (truncated) one
+                if stats_on_full_posterior or posterior_resample_n is not None:
+                    stats_idx, stats_w = cand_idx, w_full_n
+                else:
+                    stats_idx, stats_w = cand_kept, w_kept
                 stats_out = None
                 posts_target_out = None
                 if stats_for is not None:
@@ -2128,21 +2240,21 @@ class GridFitter:
                     if return_pdf_for_stats:
                         posts_target_out = {}
 
-                    Y_cov = self.grid.targets[cand_kept][:, stats_j]
-                    if Y_cov.ndim == 1:
-                        Y_cov = Y_cov[:, None]
-                    cov = np.cov(Y_cov.T, aweights=w_kept)
+                    Y_stats = np.take(stats_T, stats_idx, axis=1)  # (K, n)
+                    cov = np.cov(Y_stats, aweights=stats_w)
                     if np.ndim(cov) == 0:
                         cov = np.array([[float(cov)]])
                     elif np.ndim(cov) == 1:
                         cov = np.diag(cov)
                     stats_out["cov"] = cov
-                    for key, j, bins in zip(stats_key, stats_j, stats_bins):
+                    for k_stat, (key, j, bins) in enumerate(
+                        zip(stats_key, stats_j, stats_bins)
+                    ):
                         bins = np.asarray(bins, dtype=float)
-                        y = self.grid.targets[cand_kept, j]
+                        y = Y_stats[k_stat]
                         if use_kde_for_stats:
                             try:
-                                kde = gaussian_kde(y, weights=w_kept)
+                                kde = gaussian_kde(y, weights=stats_w)
                             except np.linalg.LinAlgError:
                                 # Fallback to histogram if KDE fails
                                 logger.warning(
@@ -2152,13 +2264,13 @@ class GridFitter:
                                 kde = None
                             if kde is None:
                                 post, _ = np.histogram(
-                                    y, bins=bins, weights=w_kept, density=True
+                                    y, bins=bins, weights=stats_w, density=True
                                 )
                             else:
                                 post = kde.evaluate(0.5 * (bins[:-1] + bins[1:]))
                         else:
                             post, _ = np.histogram(
-                                y, bins=bins, weights=w_kept, density=True
+                                y, bins=bins, weights=stats_w, density=True
                             )
                         st = pdf_stats(bins, post, find_multimodal=find_multimodal)
 
@@ -2224,6 +2336,15 @@ class GridFitter:
                     if posterior_keep_max_candidates is None
                     else int(posterior_keep_max_candidates),
                     "posterior_keep_ties": bool(posterior_keep_ties),
+                    "stats_on_full_posterior": bool(
+                        stats_on_full_posterior or posterior_resample_n is not None
+                    ),
+                    "posterior_resample_n": None
+                    if posterior_resample_n is None
+                    else int(posterior_resample_n),
+                    "posterior_resample_seed": None
+                    if posterior_resample_seed is None
+                    else int(posterior_resample_seed),
                     "find_multimodal": bool(find_multimodal),
                     "return_pdf_for_stats": bool(return_pdf_for_stats),
                     "stats_for": list(stats_key) if stats_for is not None else None,
