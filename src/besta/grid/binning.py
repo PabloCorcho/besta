@@ -1861,3 +1861,45 @@ class NestedBinner(BaseBinner):
         obj._observable_names = list(d.get("_observable_names", []))
         obj._grid_n = int(d.get("_grid_n", obj._X.shape[0] if obj._X is not None else 0))
         return obj
+
+
+class ObservableWindowBinner:
+    """
+    Candidates = every model whose observable ``dim`` lies within +-``n_sigma`` sigma of the query (typically the
+    redshift, the last observable): no preselection in the other observables, so the posterior over the window is
+    exact up to the window edges.
+
+    ``candidates`` returns sorted model indices (the generic binner interface). ``GridFitter.fit_batch`` recognises
+    this binner (``window_bounds``) and then runs its fused fast path on a copy of the grid sorted along ``dim``, where
+    the window is a contiguous slice (no gathers).
+
+    Parameters
+    ----------
+    dim : int
+        Observable column of the window (default -1, the last one).
+    n_sigma : float
+        Half-width in units of the query uncertainty of ``dim``.
+    min_half_width : float
+        Lower limit of the half-width (in native units), against tiny uncertainties.
+    """
+
+    def __init__(self, dim: int = -1, n_sigma: float = 5.0, min_half_width: float = 0.02):
+        self.dim = int(dim)
+        self.n_sigma = float(n_sigma)
+        self.min_half_width = float(min_half_width)
+        self.dims = [self.dim]
+        self._v = None
+
+    def fit(self, grid) -> "ObservableWindowBinner":
+        self._v = np.ascontiguousarray(grid.observables[:, self.dim], dtype=np.float32)
+        return self
+
+    def window_bounds(self, y_native: np.ndarray, sigmas_native: np.ndarray) -> Tuple[np.float32, np.float32]:
+        """(low, high) of the window in the units of observable ``dim``, as float32 (the grid's precision)."""
+        c = float(y_native[self.dim])
+        half = max(self.n_sigma * float(sigmas_native[self.dim]), self.min_half_width)
+        return np.float32(c - half), np.float32(c + half)
+
+    def candidates(self, y_native: np.ndarray, sigmas_native: np.ndarray):
+        lo, hi = self.window_bounds(y_native, sigmas_native)
+        return np.flatnonzero((self._v >= lo) & (self._v <= hi)), 0

@@ -41,6 +41,13 @@ from besta.postprocess import (
 
 from besta.logging import get_logger
 
+try:  # Numba for the fused fast path of fit_batch (a NumPy engine is used without it)
+    import numba as _numba
+
+    _HAVE_NUMBA = hasattr(_numba, "__version__")
+except ImportError:  # pragma: no cover
+    _HAVE_NUMBA = False
+
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -64,6 +71,205 @@ def _guess_slices(n_objects, n_observables, n_jobs, tasks_per_worker=6):
         out.append((s, s + size))
         s += size
     return out
+
+
+def _grid_log_weights(grid) -> Optional[np.ndarray]:
+    """log of the grid's per-model sampling weights (clipped at 1e-300), cached on the grid; None without weights."""
+    w = getattr(grid, "weights", None)
+    if w is None:
+        return None
+    cache = grid.__dict__.setdefault("_besta_fit_cache", {})
+    key = ("log_weights", id(w))
+    if key not in cache:
+        with np.errstate(divide="ignore"):
+            cache[key] = np.log(np.clip(np.asarray(w, dtype=np.float64), 1e-300, np.inf))
+    return cache[key]
+
+
+def _grid_stats_cache(grid, stats_j, stats_bins):
+    """
+    Statistics targets stored row-wise, shape (K, N), and the histogram bin of every model for each target, cached
+    on the grid.
+
+    Bin indices follow ``np.histogram``: bin i holds bins[i] <= y < bins[i+1], the last bin also holds y == bins[-1].
+    They are stored shifted by one (0 = outside the bins or not finite) so a weighted ``np.bincount`` needs no mask.
+    """
+    cache = grid.__dict__.setdefault("_besta_fit_cache", {})
+    key = ("stats", tuple(int(j) for j in stats_j),
+           tuple(np.asarray(b, dtype=np.float64).tobytes() for b in stats_bins))
+    if key not in cache:
+        T = np.ascontiguousarray(grid.targets[:, list(stats_j)].T)
+        binidx = []
+        for k, b in enumerate(stats_bins):
+            b = np.asarray(b, dtype=np.float64)
+            y = np.asarray(T[k], dtype=np.float64)
+            i = np.searchsorted(b, y, side="right")              # 1..nb inside [b0, b_last)
+            i[y == b[-1]] = len(b) - 1                         # right edge closed, as np.histogram
+            i[(y < b[0]) | (y > b[-1]) | ~np.isfinite(y)] = 0
+            binidx.append(i.astype(np.uint16 if len(b) < 65535 else np.uint32))
+        cache.clear() if len(cache) > 8 else None
+        cache[key] = (T, binidx)
+    return cache[key]
+
+
+def _hist_density_from_binidx(binidx_k, idx, w, bins) -> np.ndarray:
+    """np.histogram(y[idx], bins, weights=w, density=True) from the cached (shifted) bin indices."""
+    nb = len(bins) - 1
+    h = np.bincount(binidx_k[idx], weights=w, minlength=nb + 1)[1:]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return h / np.diff(bins) / h.sum()
+
+
+def _weighted_cov(Y: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """
+    Same as ``np.cov(Y, aweights=w)`` (rows are variables), from the weighted first and second moments with BLAS and
+    without the centred copy np.cov makes. Returns a (K, K) array also for K = 1.
+    """
+    w = np.asarray(w, dtype=np.float64)
+    v1, v2 = w.sum(), np.dot(w, w)
+    Y64 = np.asarray(Y, dtype=np.float64)
+    mu = Y64 @ w / v1
+    S2 = (Y64 * w) @ Y64.T
+    fact = v1 - v2 / v1
+    cov = (S2 - v1 * np.outer(mu, mu)) / fact
+    return np.atleast_2d(cov)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Fused fast path of GridFitter.fit_batch: window candidates on a grid copy sorted along the window observable
+# ----------------------------------------------------------------------------------------------------------------------
+class _WindowCache:
+    """Grid arrays sorted along the window observable, for the fused fast path (built once per grid and setup)."""
+
+    def __init__(self, grid, dim, stats_j, stats_bins, log_prior_weight):
+        v = np.asarray(grid.observables[:, dim])
+        self.order = np.argsort(v, kind="stable")
+        self.v = np.ascontiguousarray(v[self.order], dtype=np.float32)
+        X = np.ascontiguousarray(grid.observables[self.order])
+        self.X = X if X.dtype in (np.float32, np.float64) else X.astype(np.float64)
+        self.lpw = np.ascontiguousarray(log_prior_weight[self.order], dtype=np.float64)
+        if len(stats_j):
+            T, binidx = _grid_stats_cache(grid, stats_j, stats_bins)
+            dt = np.uint32 if any(b.dtype == np.uint32 for b in binidx) else np.uint16
+            self.binidx = np.ascontiguousarray(np.stack([b.astype(dt, copy=False) for b in binidx])[:, self.order])
+            self.Y = np.ascontiguousarray(T[:, self.order])
+            self.nb = [len(b) - 1 for b in stats_bins]
+        else:
+            self.binidx = np.zeros((0, len(self.order)), dtype=np.uint16)
+            self.Y = np.zeros((0, len(self.order)), dtype=np.float32)
+            self.nb = []
+        self.nbins_tot = (max(self.nb) if self.nb else 0) + 1
+
+
+def _grid_window_cache(grid, dim, stats_j, stats_bins, prior) -> _WindowCache:
+    cache = grid.__dict__.setdefault("_besta_fit_cache", {})
+    key = ("window", int(dim), id(prior), tuple(int(j) for j in stats_j),
+           tuple(np.asarray(b, dtype=np.float64).tobytes() for b in stats_bins))
+    if key not in cache:
+        n = grid.n_models
+        lpw = np.zeros(n, dtype=np.float64)
+        if not isinstance(prior, FlatPrior):
+            lpw += np.asarray(prior.log_prob_for_models(grid.targets), dtype=np.float64)
+        lw = _grid_log_weights(grid)
+        if lw is not None:
+            lpw += lw
+        for k in [k for k in cache if k[0] == "window"]:
+            del cache[k]                                   # one sorted copy at a time (memory)
+        cache[key] = _WindowCache(grid, dim, stats_j, stats_bins, lpw)
+    return cache[key]
+
+
+if _HAVE_NUMBA:
+    from numba import njit as _njit
+
+    @_njit(fastmath=True, cache=True, nogil=True)
+    def _fused_window_kernel(X, lpw, lo, hi, x, invh, binidx, Y, nbins_tot, u):  # pragma: no cover (numba)
+        """
+        One query, models lo:hi of the sorted grid, three streaming passes and no gathers:
+        1) log posterior = -chi2/2 + log(prior x weight), and its maximum;
+        2) weights w = exp(logp - max); their sum and sum of squares, per-target weighted histograms (bin 0 = outside)
+           and the weighted first and second moments of the statistics targets;
+        3) inverse-CDF draws at the sorted uniforms ``u`` (multinomial resampling).
+        Returns (w, H, S1, S2, sum_w, sum_w2, draws) with draws local to lo.
+        """
+        n = hi - lo
+        P = X.shape[1]
+        K = binidx.shape[0]
+        w = np.empty(n, dtype=np.float64)
+        mx = -np.inf
+        for i in range(n):
+            s = 0.0
+            for j in range(P):
+                d = (X[lo + i, j] - x[j]) * invh[j]
+                s += d * d
+            v = -0.5 * s + lpw[lo + i]
+            w[i] = v
+            if v > mx:
+                mx = v
+        H = np.zeros((K, nbins_tot), dtype=np.float64)
+        S1 = np.zeros(K, dtype=np.float64)
+        S2 = np.zeros((K, K), dtype=np.float64)
+        yk = np.empty(K, dtype=np.float64)
+        sw = 0.0
+        sw2 = 0.0
+        for i in range(n):
+            wi = np.exp(w[i] - mx)
+            w[i] = wi
+            sw += wi
+            sw2 += wi * wi
+            for k in range(K):
+                H[k, binidx[k, lo + i]] += wi
+                yk[k] = Y[k, lo + i]
+                S1[k] += wi * yk[k]
+            for k in range(K):
+                wy = wi * yk[k]
+                for l in range(k, K):
+                    S2[k, l] += wy * yk[l]
+        for k in range(K):
+            for l in range(k):
+                S2[k, l] = S2[l, k]
+        R = u.shape[0]
+        draws = np.empty(R, dtype=np.int64)
+        c = 0.0
+        r = 0
+        for i in range(n):
+            c += w[i]
+            while r < R and u[r] * sw < c:
+                draws[r] = i
+                r += 1
+            if r == R:
+                break
+        while r < R:
+            draws[r] = n - 1
+            r += 1
+        return w, H, S1, S2, sw, sw2, draws
+
+
+def _fused_window_numpy(C, lo, hi, x, invh, u, chunk=262144):
+    """NumPy engine of the fused fast path (same outputs as the Numba kernel, contiguous slices, no gathers)."""
+    n = hi - lo
+    K = C.binidx.shape[0]
+    w = np.empty(n, dtype=np.float64)
+    for a in range(0, n, chunk):
+        b = min(n, a + chunk)
+        d = (np.asarray(C.X[lo + a:lo + b], dtype=np.float64) - x) * invh
+        w[a:b] = -0.5 * np.einsum("ij,ij->i", d, d)
+    w += C.lpw[lo:hi]
+    w = np.exp(w - w.max())
+    sw, sw2 = float(w.sum()), float(np.dot(w, w))
+    H = np.zeros((K, C.nbins_tot), dtype=np.float64)
+    S1 = np.zeros(K, dtype=np.float64)
+    S2 = np.zeros((K, K), dtype=np.float64)
+    for k in range(K):
+        h = np.bincount(C.binidx[k, lo:hi], weights=w, minlength=C.nb[k] + 1)
+        H[k, : h.size] = h
+    for a in range(0, n, chunk):
+        b = min(n, a + chunk)
+        Yc = np.asarray(C.Y[:, lo + a:lo + b], dtype=np.float64)
+        S1 += Yc @ w[a:b]
+        S2 += (Yc * w[a:b]) @ Yc.T
+    draws = np.minimum(np.searchsorted(np.cumsum(w), u * sw, side="right"), n - 1)
+    return w, H, S1, S2, sw, sw2, draws
 
 
 def _resample_posterior(
@@ -1711,13 +1917,19 @@ class GridFitter:
         x_models_native = (
             self.grid.observables if idx is None else self.grid.observables[idx]
         )
-        Tc = self.grid.targets if idx is None else self.grid.targets[idx]
-        if getattr(self.grid, "weights", None) is None:
-            wc = None
-        elif idx is None:
-            wc = self.grid.weights
+        # A flat prior does not look at the targets: do not gather them (Nc x Q copy per query).
+        if isinstance(self.prior, FlatPrior):
+            Tc = None
         else:
-            wc = self.grid.weights[idx]
+            Tc = self.grid.targets if idx is None else self.grid.targets[idx]
+        # log of the per-model sampling weights, computed once per grid
+        log_w_all = _grid_log_weights(self.grid)
+        if log_w_all is None:
+            lwc = None
+        elif idx is None:
+            lwc = log_w_all
+        else:
+            lwc = log_w_all[idx]
 
         # Map to evaluation space if requested
         if self.use_standardised and hasattr(self.grid, "transform_observables"):
@@ -1745,7 +1957,7 @@ class GridFitter:
             targets_models=Tc,
             likelihood=self.likelihood,
             prior=self.prior,
-            model_weights=wc,
+            log_model_weights=lwc,
             prior_needs_observables=prior_needs_obs,
             observables_models=prior_obs,
         )
@@ -1833,6 +2045,7 @@ class GridFitter:
         stats_on_full_posterior: bool = False,
         posterior_resample_n: Optional[int] = None,
         posterior_resample_seed: Optional[int] = None,
+        fast_path: str = "auto",  # "auto" | "numba" | "numpy" | "off"
         return_mode: str = "iter",  # "iter" | "list"
         # Save results into HDF5
         output_hdf5_path: Optional[str] = None,
@@ -1948,6 +2161,15 @@ class GridFitter:
         posterior_resample_seed : int or None, optional
             Seed for the resampling; combined with the query index so results
             do not depend on slicing or ``n_jobs``.
+        fast_path : {"auto", "numba", "numpy", "off"}, optional
+            Fused fast path, used when the binner is an ``ObservableWindowBinner`` (it has ``window_bounds``), the
+            likelihood is a diagonal Gaussian (``GaussianProductLikelihood`` or its Numba version), the prior does not
+            depend on observables, ``use_standardised`` is False, ``posterior_resample_n`` is set and the statistics use
+            histograms. The grid is sorted once along the window observable; each query is then one streaming pass
+            over a contiguous slice (likelihood, weights, histograms, moments and resampling fused, no gathers).
+            "auto" uses the Numba kernel if Numba is available, else NumPy. Results equal the general path up to
+            floating-point rounding, except the stored draws, which come from another random stream of the same
+            distribution (sorted uniforms instead of ``Generator.choice``). "off" always uses the general path.
 
         Returns
         -------
@@ -2013,17 +2235,20 @@ class GridFitter:
         else:
             stats_j, stats_key = [], []
 
-        # Target columns used for the statistics, stored row-wise (K, N) so that
-        # each source only gathers K x n_candidates values (not the full rows).
-        stats_T = (
-            np.ascontiguousarray(self.grid.targets[:, stats_j].T)
-            if len(stats_j) > 0
-            else None
+        # Target columns used for the statistics, stored row-wise (K, N), and the histogram bin of every model for
+        # every statistics target; both cached on the grid (computed once, not per batch).
+        stats_T, stats_binidx = (
+            _grid_stats_cache(self.grid, stats_j, stats_bins) if len(stats_j) > 0 else (None, None)
         )
 
         # Backend selection
         if backend not in ("thread", "process"):
             raise ValueError("backend must be 'thread' or 'process'")
+        # Several worker threads: run the Numba likelihood serially in each thread (nogil) instead of nesting Numba's
+        # own thread pool inside ours (oversubscription, or serialisation on the GIL).
+        _lik_parallel_saved = getattr(self.likelihood, "parallel", None)
+        if _lik_parallel_saved is not None and backend == "thread" and int(n_jobs or 1) > 1:
+            self.likelihood.parallel = False
 
         if backend == "process":
             try:
@@ -2155,6 +2380,90 @@ class GridFitter:
                 lev = lev
             return idx, lev
 
+        # Fused fast path (see the ``fast_path`` parameter)
+        use_fast = (
+            fast_path != "off"
+            and binner is not None
+            and hasattr(binner, "window_bounds")
+            and isinstance(self.likelihood, GaussianProductLikelihood)
+            and not isinstance(self.prior, ObservableDependentPrior)
+            and not self.use_standardised
+            and posterior_resample_n is not None
+            and not use_kde_for_stats
+        )
+        if fast_path in ("numba", "numpy") and not use_fast:
+            raise ValueError("fast_path requested but its conditions are not met (see the fit_batch docstring)")
+        if use_fast:
+            engine = "numba" if (_HAVE_NUMBA and fast_path in ("auto", "numba")) else "numpy"
+            if fast_path == "numba" and not _HAVE_NUMBA:
+                raise ImportError("fast_path='numba' needs Numba")
+            wc = _grid_window_cache(self.grid, binner.dim, stats_j, stats_bins, self.prior)
+            if verbose:
+                logger.info(f"  - fused fast path ({engine}): models sorted along observable {binner.dim}")
+
+        def _fast_worker(s: int, e: int) -> List[Dict[str, Any]]:
+            out = []
+            R = max(1, int(posterior_resample_n))
+            h_scale = float(getattr(self.likelihood, "scale", 1.0))
+            h_floor = float(getattr(self.likelihood, "bandwidth_floor", 0.0))
+            for m in range(s, e):
+                x = np.ascontiguousarray(X_native[m], dtype=np.float64)
+                h = np.maximum(h_scale * np.asarray(SIG_native[m], dtype=np.float64), h_floor)
+                invh = 1.0 / h
+                vlo, vhi = binner.window_bounds(X_native[m], SIG_native[m])
+                lo = int(np.searchsorted(wc.v, vlo, side="left"))
+                hi = int(np.searchsorted(wc.v, vhi, side="right"))
+                if hi <= lo:                                   # empty window: whole grid, as the general path
+                    lo, hi = 0, wc.v.size
+                ss = [int(m)] if posterior_resample_seed is None else [int(posterior_resample_seed), int(m)]
+                u = np.sort(np.random.default_rng(ss).random(R))
+                if engine == "numba":
+                    w, H, S1, S2, sw, sw2, draws = _fused_window_kernel(
+                        wc.X, wc.lpw, lo, hi, x, invh, wc.binidx, wc.Y, wc.nbins_tot, u)
+                else:
+                    w, H, S1, S2, sw, sw2, draws = _fused_window_numpy(wc, lo, hi, x, invh, u)
+                uniq, counts = np.unique(draws, return_counts=True)
+                orig = wc.order[lo + uniq]
+                srt = np.argsort(orig)
+                cand_kept = orig[srt]
+                w_kept = (counts[srt] / float(R)).astype(np.float64)
+                p_uniq = w[uniq] / sw
+                tmeta = {
+                    "n_before": int(hi - lo),
+                    "n_after": int(uniq.size),
+                    "keep_mass": np.nan,
+                    "mass_kept": float(p_uniq.sum()),
+                    "mass_dropped": 1.0 - float(p_uniq.sum()),
+                    "cut_weight": float(p_uniq.min()),
+                    "ess_before": float(sw * sw / sw2) if sw2 > 0 else 0.0,
+                    "ess_after": float(1.0 / np.sum(w_kept * w_kept)),
+                }
+                r = {"m": int(m), "level": 0, "candidates": cand_kept, "post_models": w_kept, "truncation": tmeta}
+                if stats_for is not None:
+                    stats_out = {}
+                    posts_target_out = {} if return_pdf_for_stats else None
+                    mu = S1 / sw
+                    fact = sw - sw2 / sw
+                    stats_out["cov"] = np.atleast_2d((S2 - sw * np.outer(mu, mu)) / fact)
+                    for k_stat, (key, bins) in enumerate(zip(stats_key, stats_bins)):
+                        bins = np.asarray(bins, dtype=float)
+                        hk = H[k_stat, 1: wc.nb[k_stat] + 1]
+                        with np.errstate(invalid="ignore", divide="ignore"):
+                            post = hk / np.diff(bins) / hk.sum()
+                        st = pdf_stats(bins, post, find_multimodal=find_multimodal)
+                        stats_out[key] = {
+                            "mean": st["mean"], "std": st["std"], "map": st["map"], "median": st["median"],
+                            "lo68": st["lo68"], "hi68": st["hi68"],
+                            "nmodes": len(st.get("modes", [st["map"]])) if find_multimodal else 1,
+                        }
+                        if return_pdf_for_stats:
+                            posts_target_out[key] = post
+                    r["stats"] = stats_out
+                    if posts_target_out is not None:
+                        r["posts_target"] = posts_target_out
+                out.append(r)
+            return out
+
         # Slice worker
         def _slice_worker(s: int, e: int) -> List[Dict[str, Any]]:
             out = []
@@ -2241,18 +2550,16 @@ class GridFitter:
                         posts_target_out = {}
 
                     Y_stats = np.take(stats_T, stats_idx, axis=1)  # (K, n)
-                    cov = np.cov(Y_stats, aweights=stats_w)
-                    if np.ndim(cov) == 0:
-                        cov = np.array([[float(cov)]])
-                    elif np.ndim(cov) == 1:
-                        cov = np.diag(cov)
-                    stats_out["cov"] = cov
+                    stats_out["cov"] = _weighted_cov(Y_stats, stats_w)
                     for k_stat, (key, j, bins) in enumerate(
                         zip(stats_key, stats_j, stats_bins)
                     ):
                         bins = np.asarray(bins, dtype=float)
                         y = Y_stats[k_stat]
-                        if use_kde_for_stats:
+                        if not use_kde_for_stats:
+                            # same as np.histogram(y, bins, weights, density=True), on precomputed bin indices
+                            post = _hist_density_from_binidx(stats_binidx[k_stat], stats_idx, stats_w, bins)
+                        elif use_kde_for_stats:
                             try:
                                 kde = gaussian_kde(y, weights=stats_w)
                             except np.linalg.LinAlgError:
@@ -2268,10 +2575,6 @@ class GridFitter:
                                 )
                             else:
                                 post = kde.evaluate(0.5 * (bins[:-1] + bins[1:]))
-                        else:
-                            post, _ = np.histogram(
-                                y, bins=bins, weights=stats_w, density=True
-                            )
                         st = pdf_stats(bins, post, find_multimodal=find_multimodal)
 
                         stats_out[key] = {
@@ -2362,7 +2665,7 @@ class GridFitter:
             try:
                 if n_jobs == 1:
                     for s, e in slices:
-                        batch = _slice_worker(s, e)
+                        batch = (_fast_worker if use_fast else _slice_worker)(s, e)
                         for r in batch:
                             if writer is not None:
                                 writer.write(r)
@@ -2375,7 +2678,7 @@ class GridFitter:
                         else ProcessPoolExecutor
                     )
                     with Executor(max_workers=max(1, int(n_jobs))) as ex:
-                        futs = [ex.submit(_slice_worker, s, e) for (s, e) in slices]
+                        futs = [ex.submit(_fast_worker if use_fast else _slice_worker, s, e) for (s, e) in slices]
                         for fut in as_completed(futs):
                             batch = fut.result()
                             for r in batch:
@@ -2392,6 +2695,8 @@ class GridFitter:
                         writer.close()
                     except Exception:
                         pass
+                if _lik_parallel_saved is not None:
+                    self.likelihood.parallel = _lik_parallel_saved
 
         if return_mode == "iter":
             return _iter_results()
